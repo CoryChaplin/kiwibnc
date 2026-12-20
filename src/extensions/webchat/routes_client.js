@@ -1,6 +1,7 @@
 const fs = require('fs-extra');
 const path = require('path');
 const { parseBindString } = require('../../libs/helpers');
+const clientConfig = require('./clientconfig');
 
 module.exports = function(app) {
     let router = app.webserver.router;
@@ -79,22 +80,17 @@ module.exports = function(app) {
     }
 
     router.get('kiwi.clientconfig', '/api/clientconfig', clientAuth, async (ctx, next) => {
-        let raw = await app.userDb.getUserSettings(ctx.state.userId);
-        let settings = {};
-        if (raw) {
-            try {
-                let parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                    settings = parsed;
-                }
-            } catch (err) {
-                // Stored value is corrupt; hand back an empty object rather than erroring
-            }
-        }
-        ctx.body = { settings };
+        let userId = ctx.state.userId;
+        // The revision is taken before the read: a write landing in between gives a newer
+        // revision, so its notification still makes the client read again.
+        let rev = clientConfig.revisionOf(userId);
+        let settings = clientConfig.parseStored(await app.userDb.getUserSettings(userId));
+        ctx.body = { settings, rev };
     });
 
+    // The whole blob. Kept for clients that predate PATCH.
     router.put('kiwi.clientconfig', '/api/clientconfig', clientAuth, async (ctx, next) => {
+        let userId = ctx.state.userId;
         let settings = ctx.request.body && ctx.request.body.settings;
         if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
             ctx.body = { error: 'invalid_settings' };
@@ -102,13 +98,38 @@ module.exports = function(app) {
         }
 
         try {
-            await app.userDb.setUserSettings(ctx.state.userId, JSON.stringify(settings));
+            let rev = await clientConfig.serialise(userId, async () => {
+                await app.userDb.setUserSettings(userId, JSON.stringify(settings));
+                return clientConfig.bumpRevision(userId);
+            });
+            clientConfig.notifyClients(app.cons, userId, rev);
+            ctx.body = { error: false, rev };
         } catch (err) {
             ctx.body = { error: err.code || 'unknown_error' };
+        }
+    });
+
+    // What a client changed, merged into the stored blob (clientconfig.js).
+    router.patch('kiwi.clientconfig.change', '/api/clientconfig', clientAuth, async (ctx, next) => {
+        let userId = ctx.state.userId;
+        let change = clientConfig.parseChange(ctx.request.body);
+        if (!change) {
+            ctx.body = { error: 'invalid_change' };
             return;
         }
 
-        ctx.body = { error: false };
+        try {
+            let rev = await clientConfig.serialise(userId, async () => {
+                let stored = clientConfig.parseStored(await app.userDb.getUserSettings(userId));
+                let merged = clientConfig.applyChange(stored, change);
+                await app.userDb.setUserSettings(userId, JSON.stringify(merged));
+                return clientConfig.bumpRevision(userId);
+            });
+            clientConfig.notifyClients(app.cons, userId, rev);
+            ctx.body = { error: false, rev };
+        } catch (err) {
+            ctx.body = { error: err.code || 'unknown_error' };
+        }
     });
 
     app.webserver.router.post('kiwi.config', '/api/register', async (ctx, next) => {
