@@ -1044,70 +1044,272 @@
         });
 
         // --- Account-level KiwiIRC settings (user_settings) persistence ---------------
-        // Mirrors the per-buffer sync in spirit (snapshot anti-echo + init gate) but the
-        // whole user_settings blob can exceed an IRC line (aliases), so it rides HTTP
+        // The whole user_settings blob can exceed an IRC line (aliases), so it rides HTTP
         // instead of the BOUNCER protocol. Auth via the kiwibnc/clientconfig ISUPPORT token.
+        // A client sends only what it changed (PATCH): one left open with an old copy never
+        // wipes what another client set meanwhile. The BNC then tells the account's clients
+        // (BOUNCER clientconfig <rev>), which read the settings again; so does a page coming
+        // back to the foreground, which may have slept through the line.
+        // Other plugins hear kiwibnc.clientconfig.loaded (the read asked by a connection is done) and
+        // kiwibnc.clientconfig.changed (a later read changed the settings), and may emit
+        // kiwibnc.clientconfig.flush to send a change now rather than after the debounce.
         const userConfigState = {
             token: '',
             loaded: false,        // initial GET applied
-            snapshot: null,       // JSON string last synced to the BNC
+            synced: {},           // the settings as last synced with the BNC
+            rev: 0,               // revision of the BNC's settings last read
+            wanted: 0,            // highest revision announced by the BNC
+            ownRevs: [],          // revisions of our own writes, whose notice is ignored
+            reading: null,        // the GET in flight
+            forConnection: false, // a connection asked for the read in flight
             watcherAttached: false,
         };
 
-        function putUserConfig(settingsObj) {
-            if (!userConfigState.token) {
+        const isPlainObject = (val) => !!val && typeof val === 'object' && !Array.isArray(val);
+        const cloneSettings = (obj) => JSON.parse(JSON.stringify(obj || {}));
+
+        // Everything follows the account (PRD 032-01 REQ-031), except:
+        // - the device's own settings: the sound, the radio station playing (it keeps the
+        //   connection alive on mobile), memory. Never sent, ignored when read, kept when the
+        //   account's settings are applied;
+        // - seeded settings: the theme and the layout. Sent like the others, but a device takes
+        //   the account's value only while it has none of its own (as IRCCloud does).
+        // Path prefixes; the BNC's config may replace each list (kiwibnc.deviceSettings,
+        // kiwibnc.seededSettings). Per-buffer settings have their own sync and are not concerned.
+        const DEFAULT_DEVICE_SETTINGS = [
+            'buffers.mute_sound',
+            'plugin-radio.active',
+            'buffers.scrollback_size',
+        ];
+        const DEFAULT_SEEDED_SETTINGS = [
+            'theme',
+            'messageLayout',
+            'buffers.messageLayout',
+            'useMonospace',
+        ];
+
+        function pathList(configKey, defaults) {
+            const list = kiwi.state.getSetting('settings.kiwibnc.' + configKey);
+            return (Array.isArray(list) ? list : defaults).map((p) => String(p).split('.'));
+        }
+
+        const devicePaths = () => pathList('deviceSettings', DEFAULT_DEVICE_SETTINGS);
+        const seededPaths = () => pathList('seededSettings', DEFAULT_SEEDED_SETTINGS);
+
+        function isDevicePath(path, devices) {
+            return devices.some((d) => d.length <= path.length && d.every((key, i) => key === path[i]));
+        }
+
+        // The settings without the device's own.
+        function accountPart(settings) {
+            const change = { set: [], unset: devicePaths() };
+            return applySettingsChange(settings, change);
+        }
+
+        // The values `settings` holds for the given paths, as a change to lay over others.
+        function valuesAt(settings, paths) {
+            const set = [];
+            paths.forEach((path) => {
+                const value = _.get(settings, path);
+                if (value !== undefined) {
+                    set.push([path, value]);
+                }
+            });
+            return { set, unset: [] };
+        }
+
+        // JSON of the path → { path, value }, for each leaf of the account's settings (arrays
+        // are leaves; the device's own settings are left out).
+        function settingLeaves(obj, path, out, devices) {
+            out = out || new Map();
+            devices = devices || devicePaths();
+            Object.keys(obj || {}).forEach((key) => {
+                const val = obj[key];
+                const p = (path || []).concat(key);
+                if (val === undefined || isDevicePath(p, devices)) {
+                    return;
+                }
+                if (isPlainObject(val)) {
+                    settingLeaves(val, p, out, devices);
+                } else {
+                    out.set(JSON.stringify(p), { path: p, value: val });
+                }
+            });
+            return out;
+        }
+
+        // From `before` to `after`: { set: [[path, value]], unset: [path] }.
+        function diffSettings(before, after) {
+            const a = settingLeaves(before);
+            const b = settingLeaves(after);
+            const set = [];
+            const unset = [];
+            b.forEach((leaf, key) => {
+                if (!a.has(key) || JSON.stringify(a.get(key).value) !== JSON.stringify(leaf.value)) {
+                    set.push([leaf.path, leaf.value]);
+                }
+            });
+            a.forEach((leaf, key) => {
+                if (!b.has(key)) {
+                    unset.push(leaf.path);
+                }
+            });
+            return { set, unset };
+        }
+
+        // Same merge as the BNC's (clientconfig.js): unsets first, then sets.
+        function applySettingsChange(settings, change) {
+            const next = cloneSettings(settings);
+            change.unset.forEach((path) => {
+                let parent = next;
+                for (let i = 0; i < path.length - 1; i++) {
+                    if (!isPlainObject(parent[path[i]])) {
+                        return;
+                    }
+                    parent = parent[path[i]];
+                }
+                delete parent[path[path.length - 1]];
+            });
+            change.set.forEach(([path, value]) => {
+                let parent = next;
+                for (let i = 0; i < path.length - 1; i++) {
+                    if (!isPlainObject(parent[path[i]])) {
+                        parent[path[i]] = {};
+                    }
+                    parent = parent[path[i]];
+                }
+                parent[path[path.length - 1]] = value;
+            });
+            return next;
+        }
+
+        function userConfigRequest(method, body) {
+            const headers = { 'x-auth': userConfigState.token };
+            if (body) {
+                headers['content-type'] = 'application/json';
+            }
+            return fetch(basePath + '/api/clientconfig', {
+                method: method,
+                headers: new Headers(headers),
+                body: body ? JSON.stringify(body) : undefined,
+            }).then((resp) => resp.json());
+        }
+
+        // Send what changed here since the last sync.
+        function pushUserConfig() {
+            if (!userConfigState.loaded || !userConfigState.token) {
                 return;
             }
-            fetch(basePath + '/api/clientconfig', {
-                method: 'PUT',
-                headers: new Headers({
-                    'x-auth': userConfigState.token,
-                    'content-type': 'application/json',
-                }),
-                body: JSON.stringify({ settings: settingsObj || {} }),
-            }).catch((err) => {
-                log.debug('kiwibnc: failed to save client config', err && err.message);
-            });
+            const before = userConfigState.synced;
+            const current = cloneSettings(kiwi.state.user_settings);
+            const change = diffSettings(before, current);
+            if (!change.set.length && !change.unset.length) {
+                return;
+            }
+            userConfigState.synced = current;
+            const failed = (reason) => {
+                log.debug('kiwibnc: failed to save client config', reason);
+                // Sent again with the next change, or after the next read
+                if (userConfigState.synced === current) {
+                    userConfigState.synced = before;
+                }
+            };
+            userConfigRequest('PATCH', change)
+                .then((resp) => {
+                    if (!resp || resp.error) {
+                        failed(resp && resp.error);
+                        return;
+                    }
+                    userConfigState.ownRevs = userConfigState.ownRevs.concat(resp.rev).slice(-20);
+                })
+                .catch((err) => failed(err && err.message));
+        }
+
+        // Read the BNC's settings and apply them. What was changed here and not sent yet is
+        // kept on top, and goes up with the next push.
+        function readUserConfig() {
+            if (!userConfigState.token) {
+                return Promise.resolve();
+            }
+            if (userConfigState.reading) {
+                return userConfigState.reading;
+            }
+            let read = false;
+            userConfigState.reading = userConfigRequest('GET')
+                .then((resp) => {
+                    read = true;
+                    const server = (resp && isPlainObject(resp.settings)) ? resp.settings : {};
+                    const firstLoad = !userConfigState.loaded;
+                    const local = kiwi.state.user_settings || {};
+                    userConfigState.rev = Math.max(userConfigState.rev, (resp && resp.rev) || 0);
+
+                    if (firstLoad && !Object.keys(server).length && Object.keys(local).length) {
+                        // First connect for this account: migrate the existing local
+                        // settings up to the BNC instead of wiping them with an empty blob.
+                        userConfigState.synced = {};
+                        userConfigState.loaded = true;
+                        pushUserConfig();
+                        return;
+                    }
+
+                    // On the first read the BNC is authoritative over this page's settings,
+                    // except the device's own, never taken from it, and the seeded ones the
+                    // device already has. Those count as synced: a device does not send its
+                    // theme back at each read.
+                    const pending = firstLoad ?
+                        { set: [], unset: [] } :
+                        diffSettings(userConfigState.synced, local);
+                    const account = applySettingsChange(accountPart(server), valuesAt(local, seededPaths()));
+                    userConfigState.synced = cloneSettings(account);
+                    const next = applySettingsChange(
+                        applySettingsChange(account, pending),
+                        valuesAt(local, devicePaths())
+                    );
+                    const changed = JSON.stringify(next) !== JSON.stringify(local);
+                    if (firstLoad || changed) {
+                        // Passing only user_settings (no networks key) means importState
+                        // does NOT reset networks/buffers.
+                        kiwi.state.importState(JSON.stringify({ user_settings: next }));
+                    }
+                    userConfigState.loaded = true;
+                    if (changed && !firstLoad && !userConfigState.forConnection) {
+                        kiwi.emit('kiwibnc.clientconfig.changed');
+                    }
+                })
+                .catch((err) => {
+                    log.debug('kiwibnc: failed to load client config', err && err.message);
+                })
+                .then(() => {
+                    userConfigState.reading = null;
+                    // The connection that asked hears once the read is applied; not after a
+                    // failed one, so nothing is reconciled with settings that may be stale.
+                    const forConnection = userConfigState.forConnection;
+                    userConfigState.forConnection = false;
+                    if (read && forConnection) {
+                        kiwi.emit('kiwibnc.clientconfig.loaded');
+                    }
+                    // Announced while we were reading, and not in what we read
+                    if (userConfigState.loaded && userConfigState.wanted > userConfigState.rev) {
+                        userConfigState.wanted = 0;
+                        readUserConfig();
+                    }
+                });
+            return userConfigState.reading;
         }
 
         function loadUserConfig(network) {
-            if (userConfigState.loaded) {
-                return;
-            }
             const token = network.ircClient.network.supports('kiwibnc/clientconfig');
             if (!token) {
                 return;
             }
             userConfigState.token = token;
-
-            fetch(basePath + '/api/clientconfig', { headers: new Headers({ 'x-auth': token }) })
-                .then((resp) => resp.json())
-                .then((resp) => {
-                    const serverSettings = (resp && resp.settings && typeof resp.settings === 'object' && !Array.isArray(resp.settings)) ?
-                        resp.settings : {};
-                    const localSettings = kiwi.state.user_settings || {};
-                    const serverEmpty = Object.keys(serverSettings).length === 0;
-                    const localNonEmpty = Object.keys(localSettings).length > 0;
-
-                    if (serverEmpty && localNonEmpty) {
-                        // First connect for this account: migrate the existing local
-                        // settings up to the BNC instead of wiping them with an empty blob.
-                        userConfigState.snapshot = JSON.stringify(localSettings);
-                        putUserConfig(localSettings);
-                    } else {
-                        // Server is authoritative: apply its blob. Passing only user_settings
-                        // (no networks key) means importState does NOT reset networks/buffers.
-                        kiwi.state.importState(JSON.stringify({ user_settings: serverSettings }));
-                        userConfigState.snapshot = JSON.stringify(kiwi.state.user_settings || {});
-                    }
-                    userConfigState.loaded = true;
-                })
-                .catch((err) => {
-                    log.debug('kiwibnc: failed to load client config', err && err.message);
-                });
+            // Read again at each connection: notices sent while disconnected were missed.
+            userConfigState.forConnection = true;
+            readUserConfig();
         }
 
-        // Push local user_settings changes up to the BNC (debounced, snapshot-gated).
+        // Push local user_settings changes up to the BNC (debounced, diff-gated), and read
+        // the BNC's when it says they moved.
         function attachUserSettingsWatcher() {
             if (userConfigState.watcherAttached) {
                 return;
@@ -1117,21 +1319,35 @@
             }
             userConfigState.watcherAttached = true;
 
-            const pushConfig = _.debounce(() => {
-                // Don't push until the initial GET has been applied, otherwise startup
-                // local state could overwrite the BNC's stored blob.
-                if (!userConfigState.loaded) {
-                    return;
-                }
-                const currentStr = JSON.stringify(kiwi.state.user_settings || {});
-                if (currentStr === userConfigState.snapshot) {
-                    return;
-                }
-                userConfigState.snapshot = currentStr;
-                putUserConfig(kiwi.state.user_settings || {});
-            }, 2000);
-
+            const pushConfig = _.debounce(pushUserConfig, 2000);
             kiwi.state.$watch('user_settings', pushConfig, { deep: true });
+            // A change made just before the page goes is not left behind
+            window.addEventListener('pagehide', () => pushConfig.flush());
+            // Sent now: Vue's watcher only runs at the next tick, so the push is called
+            // directly instead of flushing a debounce not yet started.
+            kiwi.on('kiwibnc.clientconfig.flush', () => {
+                pushConfig.cancel();
+                pushUserConfig();
+            });
+
+            kiwi.on('irc.raw.BOUNCER', (command, event) => {
+                const params = event && event.params;
+                if (!params || params[0] !== 'clientconfig' || !userConfigState.loaded) {
+                    return;
+                }
+                const rev = parseInt(params[1], 10) || 0;
+                if (rev <= userConfigState.rev || userConfigState.ownRevs.indexOf(rev) !== -1) {
+                    return;
+                }
+                userConfigState.wanted = Math.max(userConfigState.wanted, rev);
+                readUserConfig();
+            });
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible' && userConfigState.loaded) {
+                    readUserConfig();
+                }
+            });
         }
 
         // Push local per-buffer setting changes to the BNC so they persist and sync
