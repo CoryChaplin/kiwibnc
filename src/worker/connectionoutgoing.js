@@ -263,6 +263,13 @@ class ConnectionOutgoing {
         this.state.isupports = [];
         this.state.registrationLines = [];
 
+        // A new registration is starting, so this is the one safe moment to switch to the
+        // network's configured nick (see loadConnectionInfo()). Keep the current nick if the
+        // network has none configured.
+        if (this.state.configuredNick) {
+            this.state.nick = this.state.configuredNick;
+        }
+
         // tempSet() saves the state
         await this.state.tempSet('reconnecting', null);
         await this.state.tempSet('irc_error', null);

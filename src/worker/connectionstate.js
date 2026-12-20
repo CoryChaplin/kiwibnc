@@ -177,6 +177,11 @@ class ConnectionState {
         this.authNetworkName = '';
         this.authAdmin = false;
 
+        // Outgoing: the nick configured for the network, as read by loadConnectionInfo().
+        // Only applied to this.nick when a new registration starts (onUpstreamConnected), never
+        // while a socket may still be alive. Not persisted: it is re-read on every open().
+        this.configuredNick = '';
+
         // When an incoming connection finds its upstream, they add them here
         this.linkedIncomingConIds = new Set([]);
 
@@ -293,11 +298,12 @@ class ConnectionState {
                 }
             });
 
-            // We don't update the current nick if we're connected already as that would then
-            // take us out of sync with the current IRC state
-            if (!this.connected) {
-                this.nick = net.nick;
-            }
+            // Don't touch the current nick here. After a worker restart every outgoing row is
+            // loaded with connected=false even when its socket survived, so this can't tell a
+            // live connection from a dead one; overwriting the nick put the BNC out of sync with
+            // the IRC server (wrong nick in 001, own messages doubled, PMs filed under our own
+            // nick). onUpstreamConnected() applies it once a new registration really starts.
+            this.configuredNick = net.nick || '';
 
             this.username = net.username || net.nick || 'kiwibnc';
             this.realname = net.realname || net.nick || 'kiwibnc';
@@ -310,11 +316,7 @@ class ConnectionState {
             this.tls = false;
             this.sasl = { account: '', password: '' };
 
-            // We don't update the current nick if we're connected already as that would then
-            // take us out of sync with the current IRC state
-            if (!this.connected) {
-                this.nick = '';
-            }
+            this.configuredNick = '';
 
             this.username = '';
             this.realname = '';
