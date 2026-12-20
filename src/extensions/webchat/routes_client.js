@@ -54,8 +54,8 @@ module.exports = function(app) {
         ctx.body = config;
     });
 
-    // Auth for the per-account client-config API: decrypt the kiwibnc/clientconfig
-    // ISUPPORT token (encrypted `userid=<id>`) and expose it as ctx.state.userId.
+    // Auth for the per-account client-config API: unseal the kiwibnc/clientconfig
+    // ISUPPORT token (sealed `userid=<id>`, see Crypt.seal) and expose it as ctx.state.userId.
     async function clientAuth(ctx, next) {
         if (!ctx.headers['x-auth']) {
             ctx.response.status = 403;
@@ -64,8 +64,8 @@ module.exports = function(app) {
 
         let userId = null;
         try {
-            let token = app.crypt.decrypt(ctx.headers['x-auth']) || '';
-            let m = token.match(/^userid=(\d+)/);
+            let token = app.crypt.unseal(ctx.headers['x-auth']);
+            let m = token.match(/^userid=(\d+)$/);
             if (!m) {
                 throw new Error('invalid token');
             }

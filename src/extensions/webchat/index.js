@@ -17,16 +17,17 @@ module.exports.init = async function init(hooks, app) {
     routesAdmin(app);
     routesClient(app);
 
-    // Add an admin auth token to admin clients
+    // Add an admin auth token to admin clients. Its "admin:" prefix keeps it distinct from the
+    // clientconfig token below, which every user gets: the two must never be interchangeable.
     hooks.on('available_isupports', async event => {
         if (event.client.state.authAdmin) {
-            let token = app.crypt.encrypt('userid='+event.client.state.authUserId);
+            let token = app.crypt.seal(routesAdmin.ADMIN_TOKEN_PREFIX + event.client.state.authUserId);
             event.tokens.push('kiwibnc/admin=' + token);
         }
 
         // Auth token for the per-account client-config HTTP API (all authed users)
         if (event.client.state.authUserId) {
-            let token = app.crypt.encrypt('userid='+event.client.state.authUserId);
+            let token = app.crypt.seal('userid='+event.client.state.authUserId);
             event.tokens.push('kiwibnc/clientconfig=' + token);
         }
     });

@@ -1,3 +1,41 @@
+// Plaintext prefix of the admin token handed to admin clients in the kiwibnc/admin ISUPPORT token
+const ADMIN_TOKEN_PREFIX = 'admin:userid=';
+
+// Koa middleware for the admin API. The token only says which user it was issued to: the admin
+// flag is checked in the users db on every request, so a user who loses admin rights, or is
+// locked, loses access straight away. Every user also gets a clientconfig token of the form
+// 'userid=N', which must never be accepted here.
+function makeAdminAuth(app) {
+    return async function adminAuth(ctx, next) {
+        if (!ctx.headers['x-auth']) {
+            ctx.response.status = 403;
+            return;
+        }
+
+        let userId = null;
+        try {
+            let token = app.crypt.unseal(ctx.headers['x-auth']);
+            let m = token.match(/^admin:userid=(\d+)$/);
+            if (!m) {
+                throw new Error('invalid token');
+            }
+            userId = parseInt(m[1], 10);
+        } catch (err) {
+            ctx.response.status = 403;
+            return;
+        }
+
+        let user = await app.userDb.getUserById(userId);
+        if (!user || !user.admin || user.locked) {
+            ctx.response.status = 403;
+            return;
+        }
+
+        ctx.state.adminUserId = user.id;
+        await next();
+    };
+}
+
 module.exports = function(app) {
     let router = app.webserver.router;
     let userDb = app.userDb;
@@ -5,24 +43,7 @@ module.exports = function(app) {
     // Used to check if the worker has actually been restarted from the client
     let started = Date.now();
 
-    async function adminAuth(ctx, next) {
-        if (!ctx.headers['x-auth']) {
-            ctx.response.status = 403;
-            return;
-        }
-
-        try {
-            let token = app.crypt.decrypt(ctx.headers['x-auth']) || '';
-            if (!token.match(/^userid=/)) {
-                throw new Error('invalid token');
-            }
-        } catch (err) {
-            ctx.response.status = 403;
-            return;
-        }
-
-        await next();
-    };
+    const adminAuth = makeAdminAuth(app);
 
     router.post('admin.info', '/api/admin/info', adminAuth, async (ctx, next) => {
         let body = ctx.request.body;
@@ -129,9 +150,7 @@ module.exports = function(app) {
             }
 
         } else if (body.act === 'deleteuser') {
-            let adminToken = app.crypt.decrypt(ctx.headers['x-auth']) || '';
-            let adminMatch = adminToken.match(/^userid=(\d+)/);
-            let adminUserId = adminMatch ? parseInt(adminMatch[1]) : null;
+            let adminUserId = ctx.state.adminUserId;
 
             let user = await userDb.getUser(body.username);
             if (!user) {
@@ -152,3 +171,6 @@ module.exports = function(app) {
         ctx.body = { error: false };
     });
 };
+
+module.exports.ADMIN_TOKEN_PREFIX = ADMIN_TOKEN_PREFIX;
+module.exports.makeAdminAuth = makeAdminAuth;

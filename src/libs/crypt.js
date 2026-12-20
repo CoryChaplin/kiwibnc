@@ -7,6 +7,9 @@ class Crypt {
 
     setKey(key) {
         this.key = new Buffer.from(key);
+        // Separate key for seal()/unseal() integrity tags, derived so the encryption key itself
+        // is never reused as a MAC key
+        this.macKey = crypto.createHmac('sha256', this.key).update('kiwibnc-seal-mac-v1').digest();
     }
 
     encrypt(data) {
@@ -34,6 +37,40 @@ class Crypt {
         }
 
         return decrypted;
+    }
+
+    // Encrypt and authenticate. Use this, not encrypt(), for anything handed to clients and
+    // trusted when it comes back (eg. HTTP auth tokens): encrypt() is AES-CBC without integrity,
+    // so a client can rewrite the IV and change the first plaintext block of a token it holds,
+    // eg. turn its own "userid=67" into "userid=1".
+    seal(data) {
+        let encrypted = this.encrypt(data);
+        return encrypted + ':' + this.mac(encrypted);
+    }
+
+    // Returns the plaintext of a seal()ed string, or '' if it was tampered with or is not one
+    unseal(data) {
+        if (typeof data !== 'string') {
+            return '';
+        }
+
+        let idx = data.lastIndexOf(':');
+        if (idx === -1) {
+            return '';
+        }
+
+        let encrypted = data.substr(0, idx);
+        let tag = Buffer.from(data.substr(idx + 1), 'hex');
+        let expected = Buffer.from(this.mac(encrypted), 'hex');
+        if (tag.length !== expected.length || !crypto.timingSafeEqual(tag, expected)) {
+            return '';
+        }
+
+        return this.decrypt(encrypted);
+    }
+
+    mac(data) {
+        return crypto.createHmac('sha256', this.macKey).update(data).digest('hex');
     }
 
     static generateKey() {

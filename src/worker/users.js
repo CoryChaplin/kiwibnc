@@ -171,6 +171,10 @@ class Users {
             .delete();
     }
 
+    async getUserById(userId) {
+        return this.db.factories.User.query().where('id', userId).first();
+    }
+
     async getUser(username) {
         if (!Helpers.validUsername(username)) {
             return null;
