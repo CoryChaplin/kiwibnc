@@ -6,14 +6,22 @@
  * While great for debugging and developing on kiwibnc, it reveals nearly everything about a
  * connection (channels, keys, nicks, hosts...). Passwords are redacted and every value is
  * HTML-escaped, but this may still not be great in production!
+ *
+ * Access needs HTTP Basic auth with the username and password of a kiwibnc admin account; serve it
+ * over HTTPS only. Optionally restrict it to some client addresses as well, in config.ini:
+ *   [webserver]
+ *   internals_allowed_hosts = ["203.0.113.0/24"]
  */
+
+const IpCidr = require('ip-cidr');
 
 module.exports.init = async function init(hooks, app) {
     hooks.on('available_isupports', async event => {
         event.tokens.push('kiwibnc/httpapi');
     });
 
-    app.webserver.router.get('/internals/', async ctx => {
+    app.webserver.router.get('/internals/', makeInternalsAuth(app), async ctx => {
+        ctx.set('Cache-Control', 'no-store');
         let query = ctx.request.query;
         
         let out = '<h2>KiwiBNC internals</h2>\n';
@@ -125,6 +133,63 @@ module.exports.init = async function init(hooks, app) {
         ctx.body = out;
     });
 };
+
+// Koa middleware: only kiwibnc admins, authenticated with HTTP Basic auth, and only from
+// webserver.internals_allowed_hosts when that is set
+function makeInternalsAuth(app) {
+    return async function internalsAuth(ctx, next) {
+        if (!hostAllowed(app.conf.get('webserver.internals_allowed_hosts', []), ctx.ip)) {
+            ctx.response.status = 403;
+            return;
+        }
+
+        let creds = parseBasicAuth(ctx.headers['authorization']);
+        let user = creds && await app.userDb.authUser(creds.username, creds.password, ctx.ip);
+        if (!user || !user.admin) {
+            if (creds) {
+                l.info(`[internals] refused access to ${JSON.stringify(creds.username)} from ${ctx.ip}`);
+            }
+            ctx.set('WWW-Authenticate', 'Basic realm="kiwibnc internals", charset="UTF-8"');
+            ctx.response.status = 401;
+            return;
+        }
+
+        await next();
+    };
+}
+module.exports.makeInternalsAuth = makeInternalsAuth;
+
+function parseBasicAuth(header) {
+    let m = /^Basic\s+(\S+)$/i.exec(header || '');
+    if (!m) {
+        return null;
+    }
+
+    let decoded = Buffer.from(m[1], 'base64').toString('utf8');
+    let idx = decoded.indexOf(':');
+    if (idx === -1) {
+        return null;
+    }
+
+    return { username: decoded.substr(0, idx), password: decoded.substr(idx + 1) };
+}
+module.exports.parseBasicAuth = parseBasicAuth;
+
+// An empty or missing list means no address restriction
+function hostAllowed(allowed, ip) {
+    if (!Array.isArray(allowed) || allowed.length === 0) {
+        return true;
+    }
+
+    return allowed.some((range) => {
+        if (!IpCidr.isValidAddress(range)) {
+            l.error('[internals] invalid CIDR in webserver.internals_allowed_hosts:', range);
+            return false;
+        }
+        return new IpCidr(range).contains(ip);
+    });
+}
+module.exports.hostAllowed = hostAllowed;
 
 // JSON.stringify replacer that hides credentials: the server password, sasl.password, the
 // PASS kept in an incoming connection's reg.state, and anything else whose key mentions "pass".
